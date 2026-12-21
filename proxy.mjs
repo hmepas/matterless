@@ -8,6 +8,7 @@ import https from 'node:https';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import zlib from 'node:zlib';
+import {createAgent} from './agent.mjs';
 
 const {
     MM_SERVICESETTINGS_SITEURL: siteUrl,
@@ -1317,6 +1318,11 @@ function isAssetPath(pathname) {
     return ASSET_EXTS.has(path.extname(base).toLowerCase());
 }
 
+const serveAgent = createAgent({
+    target, session: () => activeSession, readBody,
+    audit: (action, channel, status) => log(`agent action=${logValue(action)} channel=${logValue(channel ?? 'none')} status=${logValue(status)}`),
+});
+
 const server = http.createServer((req, res) => {
     // A site whose hostname is rebound to 127.0.0.1 would otherwise get the session cookies and the
     // proxy to the real server.
@@ -1328,7 +1334,9 @@ const server = http.createServer((req, res) => {
 
     const pathname = pathOf(req);
     const accept = req.headers.accept ?? '';
-    if (pathname === '/__auth') {
+    if (pathname.startsWith('/__agent/')) {
+        serveAgent(req, res, pathname);
+    } else if (pathname === '/__auth') {
         serveAuth(req, res);
     } else if (pathname === '/__auth/desktop') {
         serveAuthDesktop(req, res);

@@ -170,6 +170,102 @@ after(() => {
     fs.rmSync(dir, {recursive: true, force: true});
 });
 
+test('agent: CLI discovery, scoped DM search, context, thread, budgets and safe audit', async (t) => {
+    const me = 'a'.repeat(26);
+    const other = 'b'.repeat(26);
+    const dm = 'd'.repeat(26);
+    const channel = 'c'.repeat(26);
+    const root = 'r'.repeat(26);
+    const reply = 'p'.repeat(26);
+    const outsider = 'x'.repeat(26);
+    const person = {id: other, username: 'alice', first_name: 'Alice', email: 'hidden@example.com'};
+    const post = {id: root, channel_id: dm, user_id: other, create_at: 100, message: 'private sample', props: {hidden: true}};
+    const posts = {[root]: post, [reply]: {...post, id: reply, root_id: root, create_at: 200},
+        [outsider]: {...post, id: outsider, root_id: root, channel_id: channel, message: 'unrelated'}};
+    const calls = [];
+    const page = Array.from({length: 20}, (_, i) => ({...post, channel_id: channel, id: String(i).padStart(26, '0')}));
+    const fake = http.createServer(async (req, res) => {
+        let body = '';
+        for await (const chunk of req) body += chunk;
+        const route = req.url.split('?')[0].slice('/api/v4/'.length);
+        calls.push({route, body, auth: req.headers.authorization});
+        const fixtures = {
+            'users/me/channels': [{type: 'D', id: dm, name: `${me}__${other}`},
+                {type: 'O', id: channel, name: 'billing', display_name: 'Billing Migration', team_id: 'team1', purpose: 'hidden'},
+                {type: 'P', id: 'z'.repeat(26), name: 'billing', display_name: 'Billing', team_id: 'team2'}],
+            'users/me/teams': [{id: 'team1', name: 'dev'}, {id: 'team2', name: 'ops'}],
+            'users/search': [person], 'users/username/alice': person, 'users/ids': [person],
+            [`posts/${root}`]: post, [`posts/${reply}`]: posts[reply], [`posts/${outsider}`]: posts[outsider],
+            'posts/search': {order: [root, outsider], posts},
+            [`posts/${root}/thread`]: {order: [root, reply, outsider], posts},
+            [`channels/${dm}/posts`]: {order: req.url.includes('before=') ? [] : [reply, outsider], posts},
+            [`channels/${channel}/posts`]: {order: page.map((p) => p.id), posts: Object.fromEntries(page.map((p) => [p.id, p]))},
+            'teams/team1/posts/search': {order: [root, outsider], posts},
+        };
+        if (!fixtures[route]) return res.writeHead(404).end('unexpected');
+        res.end(JSON.stringify(fixtures[route]));
+    });
+    await new Promise((resolve) => fake.listen(0, 'localhost', resolve));
+    t.after(() => fake.close());
+    const launch = async () => {
+        const p = await freePort();
+        const child = await startProxy(p, fake.address().port, {MM_SESSION_USERID: me, MM_SESSION_FILE: path.join(dir, 'agent-session.json')});
+        t.after(() => child.kill());
+        return p;
+    };
+    const p = await launch();
+    const headers = {'content-type': 'application/json', 'x-matterless-agent': '1'};
+    const agent = (action, input, extra = {}, toPort = p) => rq({toPort, method: 'POST', path: `/__agent/${action}`,
+        headers: {...headers, ...extra}, body: JSON.stringify(input)});
+    const cli = async (...args) => {
+        // The fake server runs on this event loop, so never block it waiting for the CLI.
+        const child = spawn(process.execPath, [path.join(import.meta.dirname, 'skills/mm/mm'), ...args], {env: {PATH: process.env.PATH, MM_PROXY_PORT: String(p)}});
+        let out = '';
+        let err = '';
+        child.stdout.on('data', (data) => { out += data; });
+        child.stderr.on('data', (data) => { err += data; });
+        assert.equal(await new Promise((resolve) => child.on('close', resolve)), 0, err);
+        return JSON.parse(out);
+    };
+    assert.equal((await agent('recent', {}, {origin: 'https://real.example'})).status, 403);
+    assert.equal((await agent('search', {}, {'x-matterless-agent': ''})).status, 403);
+    assert.equal((await agent('posts', {})).status, 404);
+    assert.equal((await agent('search', {query: 'global'})).status, 400);
+    assert.equal((await agent('search', {dm: 'alice', query: 'hello in:other'})).status, 400);
+    assert.equal((await agent('recent', {channel, limit: 21})).status, 400);
+    assert.equal(calls.length, 0);
+    assert.deepEqual(await cli('people', 'search', 'Alice'), [{username: 'alice', name: 'Alice'}]);
+    assert.deepEqual(await cli('channels', 'search', 'migration billing'), [{id: channel, name: 'billing', title: 'Billing Migration', team: 'dev', type: 'O'}]);
+    assert.equal((await agent('recent', {channel: 'billing'})).status, 409);
+    assert.ok(calls.every((c) => c.route.startsWith('users/')));
+    const found = await cli('search', '--dm', '@alice', 'needle', '--after', '2025-01-01', '--from', 'alice');
+    assert.equal(found.remaining, 99);
+    assert.equal(found.posts.length, 1);
+    assert.equal(found.posts[0].author, 'alice');
+    assert.equal(found.posts[0].message, post.message);
+    assert.equal(found.posts[0].props, undefined);
+    assert.equal(JSON.parse(calls.find((c) => c.route === 'posts/search').body).terms, 'in:@alice needle from:alice after:2025-01-01');
+    assert.deepEqual((await cli('thread', reply)).posts.map((item) => item.id), [root, reply]);
+    assert.deepEqual((await cli('context', found.posts[0].link, '-n', '2')).posts.map((item) => item.id), [root, reply]);
+    assert.equal((await agent('recent', {channel})).status, 409);
+    assert.equal((await agent('thread', {post: outsider})).status, 409);
+    assert.equal((await agent('recent', {dm: 'alice'})).status, 200);
+    const results = await Promise.all(Array.from({length: 10}, () => agent('search', {dm: 'alice', query: 'needle'})));
+    assert.equal(results.filter((r) => r.status === 429).length, 1);
+    assert.equal(results.filter((r) => r.status === 200).length, 9);
+    const teamPort = await launch();
+    const team = await agent('search', {channel: 'dev/billing', query: 'needle'}, {}, teamPort);
+    assert.equal(team.status, 200);
+    assert.deepEqual(JSON.parse(team.body).posts.map((item) => item.id), [outsider]);
+    const reads = await Promise.all(Array.from({length: 6}, () => agent('recent', {channel}, {}, teamPort)));
+    assert.equal(reads.filter((r) => r.status === 429).length, 1);
+    assert.equal(reads.flatMap((r) => JSON.parse(r.body).posts || []).length, 99);
+    assert.ok(calls.every((c) => c.auth === 'Bearer tok'));
+    const audit = fs.readFileSync(logFile, 'utf8').split('\n').filter((line) => line.includes('agent action=')).join('\n');
+    assert.match(audit, /agent action=search channel=d+ status=200/);
+    assert.doesNotMatch(audit, /needle|private sample|alice|Bearer|tok/);
+});
+
 test('a foreign Host header is refused everywhere and gets no cookies', async () => {
     for (const reqPath of ['/', '/__auth', '/__all_teams_layout', '/__telemetry', '/api/x', `/static/${HASHED}`]) {
         const res = await rq({path: reqPath, headers: {host: 'evil.example', accept: 'text/html'}});

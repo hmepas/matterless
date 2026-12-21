@@ -1,0 +1,46 @@
+#!/usr/bin/env node
+// No session files, arbitrary hosts, redirects or raw API calls.
+const {parseArgs} = require('node:util');
+const usage = `mm channels search "name words"
+mm people search "name"
+mm search (--dm @username | --channel team/name) "keywords" [--from USER] [--after YYYY-MM-DD] [--before YYYY-MM-DD]
+mm recent (--dm @username | --channel team/name)
+mm thread POST_ID_OR_LINK
+mm context POST_ID_OR_LINK
+Use -n 1..20 for reads (context: 1..10 neighbors). Channel IDs and upstream channel links also work.`;
+
+async function main() {
+    const [command, ...args] = process.argv.slice(2);
+    if (!command || command === '--help') return console.log(usage);
+    const directory = ['channels', 'people'].includes(command);
+    const scoped = ['search', 'recent'].includes(command);
+    const string = {type: 'string'};
+    const {values, positionals} = parseArgs({args, allowPositionals: true, options: {
+        ...(!directory && {limit: {...string, short: 'n'}}),
+        ...(scoped && {channel: string, dm: string}),
+        ...(command === 'search' && {from: string, before: string, after: string}),
+    }});
+    if (directory && positionals.shift() !== 'search' ||
+        !directory && !scoped && !['thread', 'context'].includes(command) ||
+        positionals.length !== (command === 'recent' ? 0 : 1) ||
+        scoped && Boolean(values.channel) === Boolean(values.dm)) throw Error(usage);
+    if (values.limit !== undefined) {
+        values.limit = Number(values.limit);
+        if (!Number.isInteger(values.limit)) throw Error(usage);
+    }
+    const action = directory ? `${command}/search` : command;
+    const input = {...values, [directory || command === 'search' ? 'query' : 'post']: positionals[0]};
+    const port = Number(process.env.MM_PROXY_PORT || 9005);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error('Invalid MM_PROXY_PORT');
+    const response = await fetch(`http://localhost:${port}/__agent/${action}`, {
+        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(60000),
+        headers: {'Content-Type': 'application/json', 'X-Matterless-Agent': '1'}, body: JSON.stringify(input),
+    });
+    const result = await response.json().catch(() => { throw Error('Agent API unavailable. Check the running matterless version.'); });
+    if (!response.ok) throw Error(`${response.status}: ${result.error}`);
+    console.log(JSON.stringify(result));
+}
+main().catch((error) => {
+    console.error(`mm: ${error.message}`);
+    process.exitCode = 1;
+});

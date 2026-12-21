@@ -116,6 +116,25 @@ All runtime settings can go in `session.env` or in the process environment.
 | `MM_PROXY_PING_TIMEOUT_MS` | `5000` | Timeout for upstream reachability check before serving HTML |
 | `MM_SESSION_TOKEN`, `MM_SESSION_USERID`, `MM_SESSION_CSRF` | empty | Optional manual cookie seed if you do not use `/login` or `/__auth` |
 
+## Read-only agent access
+
+The `mm` skill uses the proxy's active login. The CLI needs no cookies or config files. Start the updated proxy normally, then install the skill in your agent's skill directory, for example:
+
+```sh
+mkdir -p ~/.agents/skills
+ln -s "$PWD/skills/mm" ~/.agents/skills/mm
+skills/mm/mm channels search 'billing migration'
+skills/mm/mm people search 'Alice'
+skills/mm/mm search --dm @alice 'oauth' -n 5
+skills/mm/mm thread POST_ID
+```
+
+Use `skills/mm/mm --help` for filters and other commands. Set `MM_PROXY_PORT` in the CLI environment if the proxy uses a non-default port. No webapp rebuild needed.
+
+Name searches return metadata only, for up to 20 joined channels or 10 users. The first content request locks the agent API to one channel for 15 minutes, shared across CLI processes for that account. The window allows 10 searches, 30 content calls in total and 100 returned posts, including repeats. There is no client reset. The lock lives in proxy memory. A DM must already exist. Post searches use Mattermost's index and recheck channel IDs; no local message index is created. The proxy logs operation, channel ID and status, not search terms or messages.
+
+This limits accidental browsing, not hostile local processes. The `/__agent/` routes accept only local JSON POSTs with a CLI header and no browser origin. Any local process able to call them can use the current login. An agent with unrestricted shell access could also bypass these limits via the regular proxy. Use OS isolation if you need a security boundary.
+
 ## Updating Mattermost
 
 `update.sh` fetches the latest commit of `UPSTREAM_BRANCH`, rebases `public` and then the private commits in `all-teams` onto it, runs `npm ci`, type-checks with `tsc`, runs the patch tests, updates `patches/BASE`, and rebuilds `dist/`:
@@ -142,7 +161,8 @@ Run webapp tests through `test.sh`, never plain `npx jest`. Plain Jest spawns a 
 
 ## Repo map
 
-- `proxy.mjs` and `proxy.test.mjs`: standalone HTTP and WebSocket proxy with black-box tests.
+- `proxy.mjs`, `agent.mjs` and `proxy.test.mjs`: standalone HTTP and WebSocket proxy, read-only agent API and black-box tests.
+- `skills/mm/`: agent instructions and zero-dependency CLI.
 - `patches/`: numbered `git format-patch` series plus `patches/BASE`, exported from `src` branch `public`.
 - `patches.local/` (ignored): private patches for one specific server, exported from `public..all-teams`.
 - `build.sh`: builds `src/webapp/channels`, swaps `dist/`, and re-exports `patches/*.patch`.
