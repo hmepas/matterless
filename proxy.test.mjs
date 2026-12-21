@@ -219,7 +219,7 @@ test('agent: CLI discovery, scoped DM search, context, thread, budgets and safe 
         headers: {...headers, ...extra}, body: JSON.stringify(input)});
     const cli = async (...args) => {
         // The fake server runs on this event loop, so never block it waiting for the CLI.
-        const child = spawn(process.execPath, [path.join(import.meta.dirname, 'skills/mm/mm'), ...args], {env: {PATH: process.env.PATH, MM_PROXY_PORT: String(p)}});
+        const child = spawn(process.execPath, [path.join(import.meta.dirname, '.agents/skills/mm/mm'), ...args], {env: {PATH: process.env.PATH, MM_PROXY_PORT: String(p)}});
         let out = '';
         let err = '';
         child.stdout.on('data', (data) => { out += data; });
