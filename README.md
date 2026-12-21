@@ -121,7 +121,9 @@ All runtime settings can go in `session.env` or in the process environment.
 The project-local `mm` skill uses the proxy's active login. No global installation, cookies or CLI config needed. Start the updated proxy normally and run from this repository:
 
 ```sh
+.agents/skills/mm/mm me
 .agents/skills/mm/mm channels search 'billing migration'
+.agents/skills/mm/mm search --channel dev/billing --from me 'migration'
 .agents/skills/mm/mm people search 'Alice'
 .agents/skills/mm/mm search --dm @alice 'oauth' -n 5
 .agents/skills/mm/mm thread POST_ID
@@ -130,6 +132,8 @@ The project-local `mm` skill uses the proxy's active login. No global installati
 Use `.agents/skills/mm/mm --help` for filters and other commands. Set `MM_PROXY_PORT` in the CLI environment if the proxy uses a non-default port. No webapp rebuild needed.
 
 Name searches return metadata only, for up to 20 joined channels or 10 users. The first content request locks the agent API to one channel for 15 minutes, shared across CLI processes for that account. The window allows 10 searches, 30 content calls in total and 100 returned posts, including repeats. There is no client reset. The lock lives in proxy memory. A DM must already exist. Post searches use Mattermost's index and recheck channel IDs; no local message index is created. The proxy logs operation, channel ID and status, not search terms or messages.
+
+For a user-approved search of your own messages across a fixed shortlist, the proxy operator can set `MM_AGENT_SELF_SEARCH_CHANNELS` to 1–3 comma-separated channel IDs at startup. This replaces the single-channel lock with that fixed list, shares the same budget, and disables all content operations except `search --from me`. The proxy verifies each returned author ID. The CLI cannot change this list.
 
 This limits accidental browsing, not hostile local processes. The `/__agent/` routes accept only local JSON POSTs with a CLI header and no browser origin. Any local process able to call them can use the current login. An agent with unrestricted shell access could also bypass these limits via the regular proxy. Use OS isolation if you need a security boundary.
 

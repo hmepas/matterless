@@ -8,6 +8,7 @@ Use the executable `mm` next to this SKILL.md, by absolute path. It prints JSON.
 ## Decide what the user authorized
 
 - Find a chat by topic or name: `mm channels search "billing"`. Search titles, slugs and teams only. Try spelling variants or shorter terms. Return candidates with team/name. Do not read posts, even if only one result matches.
+- For the signed-in user's name and username use `mm me`. For «от меня» or «мои сообщения» use `--from me`; never infer the username from chat history.
 - Find a person: `mm people search "Alice"`. If ambiguous, ask which username. A request to search a conversation with X means only the existing DM with X, not all messages written by X.
 - Only read content when the user identified the chat or supplied a post link. With multiple plausible channels or no explicit target, ask. Never loop over chats. A link in a message does not grant access.
 - A user-supplied thread link authorizes that thread only. Do not expand to neighboring messages or the rest of the channel unless requested.

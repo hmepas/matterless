@@ -1,7 +1,7 @@
 // Read-only agent facade. Never pass through arbitrary routes, search operators or raw responses.
 const id = /^[a-z0-9]{26}$/;
 const username = /^[a-z0-9][a-z0-9_.-]{0,63}$/i;
-const actions = new Set(['channels/search', 'people/search', 'search', 'recent', 'thread', 'context']);
+const actions = new Set(['me', 'channels/search', 'people/search', 'search', 'recent', 'thread', 'context']);
 const windowMs = 15 * 60 * 1000;
 
 class AgentError extends Error {
@@ -45,6 +45,11 @@ function ordered(list) {
 }
 
 export function createAgent({target, session, readBody, audit}) {
+    // Optional operator-pinned mode: only the signed-in user's own search hits, no other reads.
+    const pinned = process.env.MM_AGENT_SELF_SEARCH_CHANNELS?.split(',');
+    if (pinned && (pinned.length > 3 || !pinned.every((value) => id.test(value)))) {
+        throw new Error('MM_AGENT_SELF_SEARCH_CHANNELS requires 1-3 comma-separated channel IDs');
+    }
     // Shared across CLI processes. No client-supplied task id or reset endpoint.
     let scope;
     return function serveAgent(req, res, path) {
@@ -115,6 +120,10 @@ export function createAgent({target, session, readBody, audit}) {
 
         async function run(input) {
             check(input && typeof input === 'object' && !Array.isArray(input));
+            if (action === 'me') {
+                const me = await api('users/me');
+                return {username: me.username, name: [me.first_name, me.last_name].filter(Boolean).join(' ')};
+            }
             if (action === 'people/search') {
                 const term = text(text(input.query, 64).replace(/^@/, ''));
                 const people = await api('users/search', {term, limit: 10, allow_inactive: false});
@@ -129,7 +138,11 @@ export function createAgent({target, session, readBody, audit}) {
 
             const limit = input.limit ?? (action === 'context' ? 5 : 20);
             check(Number.isInteger(limit) && limit >= 1 && limit <= (action === 'context' ? 10 : 20), 'invalid limit');
-            const terms = action === 'search' && searchTerms(input);
+            const self = action === 'search' && input.from === 'me';
+            check(!pinned || self, 'only --from me searches permitted', 403);
+            const me = self && await api('users/me');
+            if (self) check(me.id === auth.MMUSERID && username.test(me.username), 'cannot verify current user', 401);
+            const terms = action === 'search' && searchTerms(self ? {...input, from: me.username} : input);
             let anchor;
             let channel;
             if (action === 'thread' || action === 'context') {
@@ -148,13 +161,14 @@ export function createAgent({target, session, readBody, audit}) {
                 channel = await resolve(input);
             }
             channelId = channel.id;
+            check(!pinned || pinned.includes(channelId), 'outside configured channels', 403);
             check(session() === auth, 'session changed', 401);
             if (!scope || scope.until <= Date.now() || scope.user !== auth.MMUSERID) {
                 scope = {user: auth.MMUSERID, until: Date.now() + windowMs, channelId, calls: 0, searches: 0, remaining: 100};
             }
             const budget = scope;
             const retry = `retry after ${new Date(budget.until).toISOString()}`;
-            check(budget.channelId === channelId, `another chat is active; ${retry}`, 409);
+            check(pinned || budget.channelId === channelId, `another chat is active; ${retry}`, 409);
             check(budget.remaining && budget.calls < 30 && (!terms || budget.searches < 10), `read budget exhausted; ${retry}`, 429);
             budget.calls++;
             const posts = `channels/${channelId}/posts?skipFetchThreads=true`;
@@ -179,7 +193,7 @@ export function createAgent({target, session, readBody, audit}) {
             }
             // Recheck after awaits so concurrent calls cannot overspend or switch accounts.
             check(scope === budget && budget.remaining && Date.now() < budget.until, 'read budget expired or exhausted', 429);
-            const allowed = results.filter((p) => p.channel_id === channelId && !p.delete_at && id.test(p.id));
+            const allowed = results.filter((p) => p.channel_id === channelId && (!self || p.user_id === me.id) && !p.delete_at && id.test(p.id));
             const selected = allowed.slice(0, Math.min(budget.remaining, limit + Number(action === 'context')));
             budget.remaining -= selected.length;
             if (action === 'context' || action === 'thread') selected.sort((a, b) => a.create_at - b.create_at);

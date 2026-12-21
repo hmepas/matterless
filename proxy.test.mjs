@@ -181,7 +181,7 @@ test('agent: CLI discovery, scoped DM search, context, thread, budgets and safe 
     const person = {id: other, username: 'alice', first_name: 'Alice', email: 'hidden@example.com'};
     const post = {id: root, channel_id: dm, user_id: other, create_at: 100, message: 'private sample', props: {hidden: true}};
     const posts = {[root]: post, [reply]: {...post, id: reply, root_id: root, create_at: 200},
-        [outsider]: {...post, id: outsider, root_id: root, channel_id: channel, message: 'unrelated'}};
+        [outsider]: {...post, id: outsider, user_id: me, root_id: root, channel_id: channel, message: 'unrelated'}};
     const calls = [];
     const page = Array.from({length: 20}, (_, i) => ({...post, channel_id: channel, id: String(i).padStart(26, '0')}));
     const fake = http.createServer(async (req, res) => {
@@ -194,6 +194,7 @@ test('agent: CLI discovery, scoped DM search, context, thread, budgets and safe 
                 {type: 'O', id: channel, name: 'billing', display_name: 'Billing Migration', team_id: 'team1', purpose: 'hidden'},
                 {type: 'P', id: 'z'.repeat(26), name: 'billing', display_name: 'Billing', team_id: 'team2'}],
             'users/me/teams': [{id: 'team1', name: 'dev'}, {id: 'team2', name: 'ops'}],
+            'users/me': {id: me, username: 'bob', first_name: 'Bob', email: 'hidden@example.com'},
             'users/search': [person], 'users/username/alice': person, 'users/ids': [person],
             [`posts/${root}`]: post, [`posts/${reply}`]: posts[reply], [`posts/${outsider}`]: posts[outsider],
             'posts/search': {order: [root, outsider], posts},
@@ -207,9 +208,9 @@ test('agent: CLI discovery, scoped DM search, context, thread, budgets and safe 
     });
     await new Promise((resolve) => fake.listen(0, 'localhost', resolve));
     t.after(() => fake.close());
-    const launch = async () => {
+    const launch = async (extra = {}) => {
         const p = await freePort();
-        const child = await startProxy(p, fake.address().port, {MM_SESSION_USERID: me, MM_SESSION_FILE: path.join(dir, 'agent-session.json')});
+        const child = await startProxy(p, fake.address().port, {MM_SESSION_USERID: me, MM_SESSION_FILE: path.join(dir, 'agent-session.json'), ...extra});
         t.after(() => child.kill());
         return p;
     };
@@ -234,6 +235,7 @@ test('agent: CLI discovery, scoped DM search, context, thread, budgets and safe 
     assert.equal((await agent('search', {dm: 'alice', query: 'hello in:other'})).status, 400);
     assert.equal((await agent('recent', {channel, limit: 21})).status, 400);
     assert.equal(calls.length, 0);
+    assert.deepEqual(await cli('me'), {username: 'bob', name: 'Bob'});
     assert.deepEqual(await cli('people', 'search', 'Alice'), [{username: 'alice', name: 'Alice'}]);
     assert.deepEqual(await cli('channels', 'search', 'migration billing'), [{id: channel, name: 'billing', title: 'Billing Migration', team: 'dev', type: 'O'}]);
     assert.equal((await agent('recent', {channel: 'billing'})).status, 409);
@@ -260,6 +262,14 @@ test('agent: CLI discovery, scoped DM search, context, thread, budgets and safe 
     const reads = await Promise.all(Array.from({length: 6}, () => agent('recent', {channel}, {}, teamPort)));
     assert.equal(reads.filter((r) => r.status === 429).length, 1);
     assert.equal(reads.flatMap((r) => JSON.parse(r.body).posts || []).length, 99);
+    const pinned = await launch({MM_AGENT_SELF_SEARCH_CHANNELS: `${dm},${channel}`});
+    const own = (args) => agent('search', {query: 'needle', from: 'me', ...args}, {}, pinned);
+    assert.deepEqual(JSON.parse((await own({dm: 'alice'})).body).posts, []);
+    assert.equal(JSON.parse(calls.at(-1).body).terms, 'in:@alice needle from:bob');
+    assert.deepEqual(JSON.parse((await own({channel})).body).posts.map((item) => item.id), [outsider]);
+    assert.equal((await own({channel: 'ops/billing'})).status, 403);
+    assert.equal((await own({channel, from: 'alice'})).status, 403);
+    assert.equal((await agent('thread', {post: root}, {}, pinned)).status, 403);
     assert.ok(calls.every((c) => c.auth === 'Bearer tok'));
     const audit = fs.readFileSync(logFile, 'utf8').split('\n').filter((line) => line.includes('agent action=')).join('\n');
     assert.match(audit, /agent action=search channel=d+ status=200/);

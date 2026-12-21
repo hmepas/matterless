@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 // No session files, arbitrary hosts, redirects or raw API calls.
 const {parseArgs} = require('node:util');
-const usage = `mm channels search "name words"
+const usage = `mm me
+mm channels search "name words"
 mm people search "name"
-mm search (--dm @username | --channel team/name) "keywords" [--from USER] [--after YYYY-MM-DD] [--before YYYY-MM-DD]
+mm search (--dm @username | --channel team/name) "keywords" [--from me|USER] [--after YYYY-MM-DD] [--before YYYY-MM-DD]
 mm recent (--dm @username | --channel team/name)
 mm thread POST_ID_OR_LINK
 mm context POST_ID_OR_LINK
@@ -16,13 +17,13 @@ async function main() {
     const scoped = ['search', 'recent'].includes(command);
     const string = {type: 'string'};
     const {values, positionals} = parseArgs({args, allowPositionals: true, options: {
-        ...(!directory && {limit: {...string, short: 'n'}}),
+        ...(!directory && command !== 'me' && {limit: {...string, short: 'n'}}),
         ...(scoped && {channel: string, dm: string}),
         ...(command === 'search' && {from: string, before: string, after: string}),
     }});
     if (directory && positionals.shift() !== 'search' ||
-        !directory && !scoped && !['thread', 'context'].includes(command) ||
-        positionals.length !== (command === 'recent' ? 0 : 1) ||
+        !directory && !scoped && !['me', 'thread', 'context'].includes(command) ||
+        positionals.length !== (command === 'recent' || command === 'me' ? 0 : 1) ||
         scoped && Boolean(values.channel) === Boolean(values.dm)) throw Error(usage);
     if (values.limit !== undefined) {
         values.limit = Number(values.limit);
