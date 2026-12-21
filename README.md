@@ -9,6 +9,7 @@ A local proxy in front of any Mattermost server that serves a patched upstream w
 The webapp patches in `patches/` apply on top of upstream Mattermost `release-10.10`.
 
 - **ALL pseudo-team sidebar.** A tile at the top of the team rail puts channels from every team, DMs, and GMs into one list with mini team badges. You can create custom categories, drag channels across teams, sort by unread or by team, and keep unread channels visible inside collapsed categories. The layout syncs to `all-teams-layout.json` on disk so it survives a wiped browser or Electron profile.
+- **Cross-team Threads.** In ALL mode, Threads and Unreads show conversations from every team, newest reply first. Shared DMs and group messages appear once. Marking all threads as read applies to every team in this mode.
 - **Latest messages panel.** A clock button in the channel header opens the 60 most recent messages in the channel in one chronological list, root posts and thread replies together, newest first.
 - **Real server links behind the proxy.** Copied permalinks, forwarded posts, file links, invite URLs, and webhooks use the real server address instead of `http://localhost:9005`. Clicking a real server link in chat or bookmarks opens inside the local app.
 - **Visible failed sends.** Upstream silently removes a post on some send errors. The patch keeps every failed send visible with a red error icon and reports failures to the local proxy log.

@@ -1,0 +1,608 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pavel Khmelinsky <hmepas@gmail.com>
+Date: Mon, 21 Dec 2026 15:14:45 +0300
+Subject: [PATCH 15/15] Merge Threads across teams in ALL mode
+
+Page each team independently and expose only the globally ordered prefix. Deduplicate shared direct threads, aggregate unread badges, and route thread actions to the owning team.
+---
+ .../threading/all_team_threads.test.ts        |  84 ++++++++++++++
+ .../components/threading/all_team_threads.ts  | 108 ++++++++++++++++++
+ .../global_threads/global_threads.tsx         |  34 ++++--
+ .../mark_all_threads_as_read_modal.tsx        |   8 +-
+ .../thread_item/thread_item.tsx               |   3 +-
+ .../thread_list/thread_list.tsx               |  24 +++-
+ .../thread_list/virtualized_thread_list.tsx   |   2 +
+ .../thread_menu/thread_menu.tsx               |   2 +-
+ .../thread_pane/thread_pane.tsx               |   2 +-
+ .../global_threads_link.tsx                   |   6 +-
+ .../src/components/threading/hooks.ts         |  20 +++-
+ .../threading/thread_viewer/index.ts          |   3 +-
+ .../mattermost-redux/src/actions/threads.ts   |   5 +-
+ 13 files changed, 274 insertions(+), 27 deletions(-)
+ create mode 100644 webapp/channels/src/components/threading/all_team_threads.test.ts
+ create mode 100644 webapp/channels/src/components/threading/all_team_threads.ts
+
+diff --git a/webapp/channels/src/components/threading/all_team_threads.test.ts b/webapp/channels/src/components/threading/all_team_threads.test.ts
+new file mode 100644
+index 00000000..2df7a512
+--- /dev/null
++++ b/webapp/channels/src/components/threading/all_team_threads.test.ts
+@@ -0,0 +1,84 @@
++// PATCH(all-teams): interleaved team histories and shared direct messages.
++import type {ThreadsState, UserThread} from '@mattermost/types/threads';
++
++import {act} from '@testing-library/react-hooks';
++
++import {Client4} from 'mattermost-redux/client';
++import ThreadConstants from 'mattermost-redux/constants/threads';
++
++import {renderHookWithContext} from 'tests/react_testing_utils';
++
++import {TestHelper} from 'utils/test_helper';
++
++import {mergeThreads, nextCursor, useMergedThreads, useThreadCounts} from './all_team_threads';
++
++function thread(id: string, lastReply: number, unread = 0): UserThread {
++    return {
++        id, last_reply_at: lastReply, unread_replies: unread, unread_mentions: 0,
++        is_following: true, reply_count: 1, participants: [], last_viewed_at: 0,
++        post: {channel_id: id, user_id: 'user'},
++    };
++}
++
++const index = {a: ['first', 'dm', 'old'], b: ['second', 'dm', 'gone', 'none'], other: ['foreign']};
++const state: ThreadsState = {
++    threadsInTeam: index,
++    unreadThreadsInTeam: index,
++    threads: {
++        first: thread('first', 100), second: thread('second', 90, 1), dm: thread('dm', 80, 2),
++        old: thread('old', 10), gone: {...thread('gone', 120), is_following: false},
++        none: thread('none', 0), foreign: thread('foreign', 200),
++    },
++    counts: {}, countsIncludingDirect: {},
++};
++
++test('sorts across teams, excludes non-memberships and deduplicates DMs', () => {
++    expect(mergeThreads(state, ['b', 'a'], false, 0)).toEqual(['first', 'second', 'dm', 'old']);
++    expect(mergeThreads(state, ['a', 'b'], true, 0)).toEqual(['second', 'dm']);
++});
++
++test('holds back old rows from quiet teams until busy teams catch up', () => {
++    const page = Array.from({length: ThreadConstants.THREADS_PAGE_SIZE}, () => state.threads.second);
++    const [cursor] = nextCursor('b', '', page);
++    expect(cursor).toEqual({teamId: 'b', before: 'second', timestamp: 90});
++    expect(mergeThreads(state, ['a', 'b'], false, cursor.timestamp)).toEqual(['first', 'second']);
++    expect(nextCursor('b', cursor.before, page)).toEqual([]);
++    expect(nextCursor('a', '', [state.threads.old])).toEqual([]);
++});
++
++test('pages only the newest unfinished team, using its own last id', async () => {
++    const teams = ['a', 'b'];
++    const fetch = jest.spyOn(Client4, 'getUserThreads').mockImplementation(async (_, teamId, options) => {
++        const size = teamId === 'a' && !options?.before ? ThreadConstants.THREADS_PAGE_SIZE : 1;
++        const threads = Array.from({length: size}, (v, i) => {
++            const id = `${teamId}${options?.before || ''}${i}`;
++            return {...thread(id, teamId === 'b' ? 1 : size + 2 - i), post: TestHelper.getPostMock({id})};
++        });
++        return {threads, total: size, total_unread_mentions: 0, total_unread_threads: 0};
++    });
++    try {
++        const {result, waitFor} = renderHookWithContext(() => useMergedThreads(teams, false, 'user'));
++        await waitFor(() => expect(result.current.loading).toBe(false));
++        expect(result.current.ids).not.toContain('b0');
++        await act(async () => result.current.loadMore());
++        expect(fetch).toHaveBeenCalledTimes(3);
++        expect(fetch).toHaveBeenLastCalledWith(expect.anything(), 'a', expect.objectContaining({before: `a${ThreadConstants.THREADS_PAGE_SIZE - 1}`}));
++        expect(result.current.ids?.slice(-1)).toEqual(['b0']);
++        expect(result.current.more).toBe(false);
++    } finally {
++        fetch.mockRestore();
++    }
++});
++
++test('counts direct mentions only once across teams', () => {
++    const {result} = renderHookWithContext(() => useThreadCounts(['a', 'b']), {
++        entities: {
++            teams: {currentTeamId: 'a'},
++            threads: {
++                countsIncludingDirect: {a: {total_unread_mentions: 3}, b: {total_unread_mentions: 5}},
++                counts: {a: {total_unread_mentions: 1}, b: {total_unread_mentions: 3}},
++            },
++        },
++    });
++    expect(result.current.total_unread_mentions).toBe(6);
++});
+diff --git a/webapp/channels/src/components/threading/all_team_threads.ts b/webapp/channels/src/components/threading/all_team_threads.ts
+new file mode 100644
+index 00000000..b7bca166
+--- /dev/null
++++ b/webapp/channels/src/components/threading/all_team_threads.ts
+@@ -0,0 +1,108 @@
++// PATCH(all-teams): merge independent team feeds without putting a synthetic team in Redux.
++import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
++import {shallowEqual, useDispatch, useSelector} from 'react-redux';
++
++import type {ThreadsState, UserThread} from '@mattermost/types/threads';
++
++import {getThreadsForCurrentTeam} from 'mattermost-redux/actions/threads';
++import ThreadConstants from 'mattermost-redux/constants/threads';
++import {getCurrentTeamId, getMyTeams} from 'mattermost-redux/selectors/entities/teams';
++import {getThreadCountsInCurrentTeam} from 'mattermost-redux/selectors/entities/threads';
++
++import {useAllTeamsMode} from 'utils/all_teams_mode';
++import type {GlobalState} from 'types/store';
++
++export function useThreadTeams() {
++    const all = useAllTeamsMode();
++    return useSelector((state: GlobalState) => all ? getMyTeams(state).map(({id}) => id).sort() : undefined, shallowEqual);
++}
++
++export function useThreadCounts(teamIds?: string[]) {
++    return useSelector((state: GlobalState) => {
++        const current = getThreadCountsInCurrentTeam(state);
++        if (!teamIds) {
++            return current;
++        }
++
++        // Only the active team's counts include DMs and GMs.
++        const result = {...current};
++        for (const id of teamIds) {
++            if (id !== getCurrentTeamId(state)) {
++                const counts = state.entities.threads.counts[id];
++                result.total_unread_threads = (result.total_unread_threads || 0) + (counts?.total_unread_threads || 0);
++                result.total_unread_mentions = (result.total_unread_mentions || 0) + (counts?.total_unread_mentions || 0);
++                result.total_unread_urgent_mentions = (result.total_unread_urgent_mentions || 0) + (counts?.total_unread_urgent_mentions || 0);
++            }
++        }
++        return result;
++    }, shallowEqual);
++}
++
++type Cursor = {teamId: string; before: string; timestamp: number};
++
++export function nextCursor(teamId: string, before: string, page: Array<Pick<UserThread, 'id' | 'last_reply_at'>>) {
++    const last = page[page.length - 1];
++    if (page.length < ThreadConstants.THREADS_PAGE_SIZE || last.id === before) {
++        return [];
++    }
++    return [{teamId, before: last.id, timestamp: last.last_reply_at}];
++}
++
++export function mergeThreads(state: ThreadsState, teams: string[], unread: boolean, cutoff: number) {
++    const index = unread ? state.unreadThreadsInTeam : state.threadsInTeam;
++    const ids = new Set(teams.flatMap((id) => index[id] || []));
++    return [...ids].filter((id) => {
++        const thread = state.threads[id];
++        return thread?.is_following && thread.last_reply_at > 0 && thread.last_reply_at >= cutoff &&
++            (!unread || thread.unread_replies || thread.unread_mentions);
++    }).sort((a, b) => state.threads[b].last_reply_at - state.threads[a].last_reply_at || a.localeCompare(b));
++}
++
++export function useMergedThreads(teams: string[] | undefined, unread: boolean, userId: string) {
++    const dispatch = useDispatch();
++    const scope = useMemo(() => ({teams, unread, userId}), [teams, unread, userId]);
++    const [page, setPage] = useState<{scope: typeof scope; cursors: Cursor[]; failed: boolean}>();
++    const pending = useRef<Promise<void>>();
++    const cursors = page?.scope === scope ? page.cursors : undefined;
++
++    // Anything older than the newest unfinished tail could be outranked on the next page.
++    const cutoff = Math.max(0, ...(cursors || []).map((cursor) => cursor.timestamp));
++    const threads = useSelector((state: GlobalState) => teams && state.entities.threads);
++    const ids = useMemo(() => teams && threads && mergeThreads(threads, teams, unread, cutoff), [threads, teams, unread, cutoff]);
++    const load = useCallback((batch: Cursor[]) => {
++        if (!pending.current) {
++            const request = Promise.all(batch.map(async (cursor) => {
++                const {teamId, before} = cursor;
++                if (before && cursor.timestamp < cutoff) {
++                    return {cursors: [cursor], failed: false};
++                }
++                const {data} = await dispatch(getThreadsForCurrentTeam({before, unread}, teamId));
++                return data ? {cursors: nextCursor(teamId, before, data.threads || []), failed: false} : {cursors: [cursor], failed: true};
++            })).then((results) => {
++                if (pending.current === request) {
++                    pending.current = undefined;
++                    setPage({scope, cursors: results.flatMap((result) => result.cursors), failed: results.some((result) => result.failed)});
++                }
++            });
++            pending.current = request;
++        }
++        return pending.current;
++    }, [scope, cutoff, dispatch, unread]);
++
++    useEffect(() => {
++        if (teams) {
++            load(teams.map((teamId) => ({teamId, before: '', timestamp: 0})));
++        }
++        return () => {
++            pending.current = undefined;
++        };
++    }, [scope]);
++
++    return {
++        ids,
++        loading: Boolean(teams && !cursors),
++        failed: page?.scope === scope && page.failed,
++        more: Boolean(cursors?.length),
++        loadMore: () => load(cursors || []),
++    };
++}
+diff --git a/webapp/channels/src/components/threading/global_threads/global_threads.tsx b/webapp/channels/src/components/threading/global_threads/global_threads.tsx
+index 05467e0a..f12c73d1 100644
+--- a/webapp/channels/src/components/threading/global_threads/global_threads.tsx
++++ b/webapp/channels/src/components/threading/global_threads/global_threads.tsx
+@@ -14,7 +14,6 @@ import {getPost} from 'mattermost-redux/selectors/entities/posts';
+ import {
+     getThreadOrderInCurrentTeam,
+     getUnreadThreadOrderInCurrentTeam,
+-    getThreadCountsInCurrentTeam,
+     getThread,
+ } from 'mattermost-redux/selectors/entities/threads';
+ 
+@@ -40,6 +39,7 @@ import {LhsItemType, LhsPage} from 'types/store/lhs';
+ import ThreadList, {ThreadFilter, FILTER_STORAGE_KEY} from './thread_list';
+ import ThreadPane from './thread_pane';
+ 
++import {useMergedThreads, useThreadCounts, useThreadTeams} from '../all_team_threads';
+ import {useThreadRouting} from '../hooks';
+ import ThreadViewer from '../thread_viewer';
+ 
+@@ -53,12 +53,17 @@ const GlobalThreads = () => {
+     const [filter, setFilter] = useGlobalState(ThreadFilter.none, FILTER_STORAGE_KEY);
+     const {currentTeamId, currentUserId, clear} = useThreadRouting();
+ 
+-    const counts = useSelector(getThreadCountsInCurrentTeam);
++    // PATCH(all-teams): keep separate page boundaries for All and Unreads.
++    const teams = useThreadTeams();
++    const counts = useThreadCounts(teams);
++    const all = useMergedThreads(teams, false, currentUserId);
++    const unread = useMergedThreads(filter === ThreadFilter.unread ? teams : undefined, true, currentUserId);
++    const feed = filter === ThreadFilter.unread ? unread : all;
+     const selectedThread = useSelector((state: GlobalState) => getThread(state, threadIdentifier));
+     const selectedThreadId = useSelector(getSelectedThreadIdInCurrentTeam);
+     const selectedPost = useSelector((state: GlobalState) => getPost(state, threadIdentifier!));
+-    const threadIds = useSelector((state: GlobalState) => getThreadOrderInCurrentTeam(state), shallowEqual);
+-    const unreadThreadIds = useSelector((state: GlobalState) => getUnreadThreadOrderInCurrentTeam(state), shallowEqual);
++    const threadIds = useSelector((state: GlobalState) => all.ids ?? getThreadOrderInCurrentTeam(state), shallowEqual);
++    const unreadThreadIds = useSelector((state: GlobalState) => unread.ids ?? getUnreadThreadOrderInCurrentTeam(state), shallowEqual);
+     const numUnread = counts?.total_unread_threads || 0;
+ 
+     useEffect(() => {
+@@ -92,12 +97,16 @@ const GlobalThreads = () => {
+ 
+     const isEmptyList = isEmpty(threadIds) && isEmpty(unreadThreadIds);
+ 
+-    const [isLoading, setLoading] = useState(isEmptyList);
++    const [teamLoading, setLoading] = useState(isEmptyList);
++    const isLoading = teams ? all.loading || unread.loading : teamLoading;
+ 
+     const shouldLoadThreads = isEmpty(threadIds);
+     const shouldLoadUnreadThreads = isEmpty(unreadThreadIds);
+ 
+     useEffect(() => {
++        if (teams) {
++            return;
++        }
+         const promises = [];
+ 
+         // this is needed to jump start threads fetching
+@@ -112,7 +121,7 @@ const GlobalThreads = () => {
+         Promise.all(promises).then(() => {
+             setLoading(false);
+         });
+-    }, [filter, threadIds, unreadThreadIds]);
++    }, [filter, threadIds, unreadThreadIds, teams]);
+ 
+     useEffect(() => {
+         if (!isLoading) {
+@@ -147,6 +156,15 @@ const GlobalThreads = () => {
+             id='app-content'
+             className={classNames('GlobalThreads app__content', {'thread-selected': Boolean(selectedThread)})}
+         >
++            {feed.failed && (
++                <button
++                    className='btn btn-primary'
++                    style={{position: 'absolute', bottom: 12, left: 12, zIndex: 2}}
++                    onClick={feed.loadMore}
++                >
++                    {formatMessage({id: 'globalThreads.retryTeams', defaultMessage: 'Some teams failed to load. Retry'})}
++                </button>
++            )}
+             {isLoading || isEmptyList ? (
+                 <div className='no-results__holder'>
+                     {isLoading ? (
+@@ -169,6 +187,8 @@ const GlobalThreads = () => {
+             ) : (
+                 <>
+                     <ThreadList
++                        teams={teams}
++                        mergedFeed={teams ? {more: feed.more && !feed.failed, loadMore: feed.loadMore} : undefined}
+                         currentFilter={filter}
+                         setFilter={setFilter}
+                         someUnread={Boolean(numUnread)}
+@@ -202,7 +222,7 @@ const GlobalThreads = () => {
+                                 link: (chunks) => (
+                                     <Link
+                                         key='single'
+-                                        to={`${url}/${unreadThreadIds[0]}`}
++                                        to={teams ? url : `${url}/${unreadThreadIds[0]}`}
+                                         onClick={handleSelectUnread}
+                                     >
+                                         {chunks}
+diff --git a/webapp/channels/src/components/threading/global_threads/mark_all_threads_as_read_modal/mark_all_threads_as_read_modal.tsx b/webapp/channels/src/components/threading/global_threads/mark_all_threads_as_read_modal/mark_all_threads_as_read_modal.tsx
+index 364f22d7..7efe2496 100644
+--- a/webapp/channels/src/components/threading/global_threads/mark_all_threads_as_read_modal/mark_all_threads_as_read_modal.tsx
++++ b/webapp/channels/src/components/threading/global_threads/mark_all_threads_as_read_modal/mark_all_threads_as_read_modal.tsx
+@@ -9,11 +9,13 @@ import {GenericModal} from '@mattermost/components';
+ import './mark_all_threads_as_read_modal.scss';
+ 
+ export type MarkAllThreadsAsReadModalProps = {
++    allTeams?: boolean;
+     onConfirm: () => void;
+     onCancel: () => void;
+ }
+ 
+ function MarkAllThreadsAsReadModal({
++    allTeams,
+     onConfirm,
+     onCancel,
+ }: MarkAllThreadsAsReadModalProps) {
+@@ -24,7 +26,11 @@ function MarkAllThreadsAsReadModal({
+             className='mark-all-threads-as-read'
+             id='mark-all-threads-as-read-modal'
+             compassDesign={true}
+-            modalHeaderText={formatMessage({
++            // PATCH(all-teams): make the scope explicit before clearing unread state.
++            modalHeaderText={allTeams ? formatMessage({
++                id: 'mark_all_threads_as_read_modal.allTeamsTitle',
++                defaultMessage: 'Mark threads in all teams as read?',
++            }) : formatMessage({
+                 id: 'mark_all_threads_as_read_modal.title',
+                 defaultMessage: 'Mark all your threads as read?',
+             })}
+diff --git a/webapp/channels/src/components/threading/global_threads/thread_item/thread_item.tsx b/webapp/channels/src/components/threading/global_threads/thread_item/thread_item.tsx
+index 44d1d1ff..7282e452 100644
+--- a/webapp/channels/src/components/threading/global_threads/thread_item/thread_item.tsx
++++ b/webapp/channels/src/components/threading/global_threads/thread_item/thread_item.tsx
+@@ -84,7 +84,8 @@ function ThreadItem({
+     isPostPriorityEnabled,
+ }: Props & OwnProps): React.ReactElement|null {
+     const dispatch = useDispatch();
+-    const {select, goToInChannel, currentTeamId} = useThreadRouting();
++    // PATCH(all-teams): resolve actions against this row's team.
++    const {select, goToInChannel, currentTeamId} = useThreadRouting(threadId);
+     const {formatMessage} = useIntl();
+     const isMobileView = useSelector(getIsMobileView);
+     const currentUserId = useSelector(getCurrentUserId);
+diff --git a/webapp/channels/src/components/threading/global_threads/thread_list/thread_list.tsx b/webapp/channels/src/components/threading/global_threads/thread_list/thread_list.tsx
+index 75d61cbb..f40ac0ba 100644
+--- a/webapp/channels/src/components/threading/global_threads/thread_list/thread_list.tsx
++++ b/webapp/channels/src/components/threading/global_threads/thread_list/thread_list.tsx
+@@ -47,6 +47,9 @@ export enum ThreadFilter {
+ export const FILTER_STORAGE_KEY = 'globalThreads_filter';
+ 
+ type Props = {
++    // PATCH(all-teams): the merged feed owns its per-team cursors.
++    teams?: string[];
++    mergedFeed?: {more: boolean; loadMore: () => Promise<void>};
+     currentFilter: ThreadFilter;
+     someUnread: boolean;
+     setFilter: (filter: ThreadFilter) => void;
+@@ -56,6 +59,8 @@ type Props = {
+ };
+ 
+ const ThreadList = ({
++    teams,
++    mergedFeed,
+     currentFilter = ThreadFilter.none,
+     someUnread,
+     setFilter,
+@@ -146,21 +151,27 @@ const ThreadList = ({
+             before = data[startIndex - 2];
+         }
+ 
+-        await dispatch(getThreadsForCurrentTeam({unread, before}));
++        if (mergedFeed) {
++            await mergedFeed.loadMore();
++        } else {
++            await dispatch(getThreadsForCurrentTeam({unread, before}));
++        }
+ 
+         setLoading(false);
+         setHasLoaded(true);
+ 
+         return {data: true};
+-    }, [currentTeamId, data, unread, selectedThreadId]);
++    }, [currentTeamId, data, unread, selectedThreadId, mergedFeed]);
+ 
+     const handleAllMarkedRead = useCallback(() => {
+         trackEvent('crt', 'mark_all_threads_read');
+-        dispatch(markAllThreadsInTeamRead(currentUserId, currentTeamId));
++        for (const teamId of teams ?? [currentTeamId]) {
++            dispatch(markAllThreadsInTeamRead(currentUserId, teamId));
++        }
+         if (currentFilter === ThreadFilter.unread) {
+             clear();
+         }
+-    }, [currentTeamId, currentUserId, currentFilter]);
++    }, [currentTeamId, currentUserId, currentFilter, teams]);
+ 
+     const handleOpenMarkAllAsReadModal = useCallback(() => {
+         const handleCloseMarkAllAsReadModal = () => {
+@@ -173,6 +184,7 @@ const ThreadList = ({
+         };
+ 
+         const modalProp: MarkAllThreadsAsReadModalProps = {
++            allTeams: teams && true,
+             onConfirm: handleConfirm,
+             onCancel: handleCloseMarkAllAsReadModal,
+         };
+@@ -182,7 +194,7 @@ const ThreadList = ({
+             dialogType: MarkAllThreadsAsReadModal,
+             dialogProps: modalProp,
+         }));
+-    }, [handleAllMarkedRead]);
++    }, [handleAllMarkedRead, teams]);
+ 
+     const {tabListProps, tabProps} = useTabs<ThreadFilter>({
+         activeTab: currentFilter,
+@@ -287,7 +299,7 @@ const ThreadList = ({
+                     loadMoreItems={handleLoadMoreItems}
+                     ids={data}
+                     selectedThreadId={selectedThreadId}
+-                    total={unread ? totalUnread : total}
++                    total={mergedFeed ? data.length + Number(mergedFeed.more) : (unread ? totalUnread : total)}
+                     isLoading={isLoading}
+                     addNoMoreResultsItem={hasLoaded && !unread}
+                 />
+diff --git a/webapp/channels/src/components/threading/global_threads/thread_list/virtualized_thread_list.tsx b/webapp/channels/src/components/threading/global_threads/thread_list/virtualized_thread_list.tsx
+index 67bbdb2f..13b7c9a4 100644
+--- a/webapp/channels/src/components/threading/global_threads/thread_list/virtualized_thread_list.tsx
++++ b/webapp/channels/src/components/threading/global_threads/thread_list/virtualized_thread_list.tsx
+@@ -122,6 +122,8 @@ function VirtualizedThreadList({
+ 
+ function areEqual(prevProps: Props, nextProps: Props) {
+     return (
++        // PATCH(all-teams): a page can advance even when all its rows were duplicates.
++        prevProps.total === nextProps.total &&
+         prevProps.selectedThreadId === nextProps.selectedThreadId &&
+         prevProps.ids.join() === nextProps.ids.join() &&
+         prevProps.isLoading === nextProps.isLoading &&
+diff --git a/webapp/channels/src/components/threading/global_threads/thread_menu/thread_menu.tsx b/webapp/channels/src/components/threading/global_threads/thread_menu/thread_menu.tsx
+index 1c53f2aa..aaf8c9e9 100644
+--- a/webapp/channels/src/components/threading/global_threads/thread_menu/thread_menu.tsx
++++ b/webapp/channels/src/components/threading/global_threads/thread_menu/thread_menu.tsx
+@@ -53,7 +53,7 @@ function ThreadMenu({
+         currentTeamId,
+         currentUserId,
+         goToInChannel,
+-    } = useThreadRouting();
++    } = useThreadRouting(threadId); // PATCH(all-teams): use the thread's team.
+ 
+     const isSaved = useSelector((state: GlobalState) => isPostFlagged(state, threadId));
+ 
+diff --git a/webapp/channels/src/components/threading/global_threads/thread_pane/thread_pane.tsx b/webapp/channels/src/components/threading/global_threads/thread_pane/thread_pane.tsx
+index 1c91a074..c9853297 100644
+--- a/webapp/channels/src/components/threading/global_threads/thread_pane/thread_pane.tsx
++++ b/webapp/channels/src/components/threading/global_threads/thread_pane/thread_pane.tsx
+@@ -44,7 +44,7 @@ const ThreadPane = ({
+         currentUserId,
+         goToInChannel,
+         select,
+-    } = useThreadRouting();
++    } = useThreadRouting(thread.id); // PATCH(all-teams): use the thread's team.
+ 
+     const {
+         id: threadId,
+diff --git a/webapp/channels/src/components/threading/global_threads_link/global_threads_link.tsx b/webapp/channels/src/components/threading/global_threads_link/global_threads_link.tsx
+index f46a6057..5f22d1de 100644
+--- a/webapp/channels/src/components/threading/global_threads_link/global_threads_link.tsx
++++ b/webapp/channels/src/components/threading/global_threads_link/global_threads_link.tsx
+@@ -12,7 +12,7 @@ import {PulsatingDot} from '@mattermost/components';
+ import {getThreadCounts} from 'mattermost-redux/actions/threads';
+ import {getInt, isCollapsedThreadsEnabled} from 'mattermost-redux/selectors/entities/preferences';
+ import {
+-    getThreadCountsInCurrentTeam, getThreadsInCurrentTeam,
++    getThreadsInCurrentTeam,
+ } from 'mattermost-redux/selectors/entities/threads';
+ 
+ import {trackEvent} from 'actions/telemetry_actions';
+@@ -40,6 +40,7 @@ import type {GlobalState} from 'types/store';
+ 
+ import ThreadsIcon from './threads_icon';
+ 
++import {useThreadCounts, useThreadTeams} from '../all_team_threads';
+ import {useThreadRouting} from '../hooks';
+ 
+ import './global_threads_link.scss';
+@@ -54,7 +55,8 @@ const GlobalThreadsLink = () => {
+     const inGlobalThreads = matchPath(pathname, {path: '/:team/threads/:threadIdentifier?'}) != null;
+     const {currentTeamId, currentUserId} = useThreadRouting();
+ 
+-    const counts = useSelector(getThreadCountsInCurrentTeam);
++    // PATCH(all-teams): include mentions from the other teams.
++    const counts = useThreadCounts(useThreadTeams());
+     const someUnreadThreads = counts?.total_unread_threads;
+     const appHaveOpenModal = useSelector(isAnyModalOpen);
+     const tipStep = useSelector((state: GlobalState) => getInt(state, Preferences.CRT_TUTORIAL_STEP, currentUserId, CrtTutorialSteps.WELCOME_POPOVER));
+diff --git a/webapp/channels/src/components/threading/hooks.ts b/webapp/channels/src/components/threading/hooks.ts
+index 18984527..966dea8a 100644
+--- a/webapp/channels/src/components/threading/hooks.ts
++++ b/webapp/channels/src/components/threading/hooks.ts
+@@ -9,17 +9,27 @@ import type {Team} from '@mattermost/types/teams';
+ import type {UserThread} from '@mattermost/types/threads';
+ 
+ import {getCurrentTeamId} from 'mattermost-redux/selectors/entities/teams';
++import {useAllTeamsMode} from 'utils/all_teams_mode';
++import type {GlobalState} from 'types/store';
+ import {getCurrentUserId} from 'mattermost-redux/selectors/entities/users';
+ 
+ /**
+  * GlobalThreads-specific hook for nav/routing, selection, and common data needed for actions.
+  */
+-export function useThreadRouting() {
++export function useThreadRouting(rootId?: string) {
+     const matchParams = useParams<{team: string; threadIdentifier?: UserThread['id']}>();
+     const params = useMemo(() => matchParams, [matchParams.threadIdentifier, matchParams.team]);
+     const history = useHistory();
+ 
+-    const currentTeamId = useSelector(getCurrentTeamId, shallowEqual);
++    // PATCH(all-teams): keep the list mounted, but target the owning team for actions and links.
++    const all = useAllTeamsMode();
++    const owner = useSelector((state: GlobalState) => {
++        const channelId = all && rootId && state.entities.threads.threads[rootId]?.post?.channel_id;
++        const id = channelId && state.entities.channels.channels[channelId]?.team_id;
++        return id ? state.entities.teams.teams[id] : undefined;
++    });
++    const activeTeamId = useSelector(getCurrentTeamId, shallowEqual);
++    const currentTeamId = owner?.id || activeTeamId;
+     const currentUserId = useSelector(getCurrentUserId, shallowEqual);
+ 
+     const select = useCallback((threadId?: UserThread['id']) => {
+@@ -28,12 +38,12 @@ export function useThreadRouting() {
+ 
+     const clear = useCallback(() => history.replace(`/${params.team}/threads`), [params.team]);
+ 
+-    const goToInChannel = useCallback((threadId?: UserThread['id'], teamName: Team['name'] = params.team) => {
++    const goToInChannel = useCallback((threadId?: UserThread['id'], teamName: Team['name'] = owner?.name || params.team) => {
+         return history.push(`/${teamName}/pl/${threadId ?? params.threadIdentifier}`);
+-    }, [params.threadIdentifier, params.team]);
++    }, [params.threadIdentifier, params.team, owner]);
+ 
+     return {
+-        params,
++        params: owner ? {...params, team: owner.name} : params,
+         history,
+         currentTeamId,
+         currentUserId,
+diff --git a/webapp/channels/src/components/threading/thread_viewer/index.ts b/webapp/channels/src/components/threading/thread_viewer/index.ts
+index 3ae39962..1936f3f7 100644
+--- a/webapp/channels/src/components/threading/thread_viewer/index.ts
++++ b/webapp/channels/src/components/threading/thread_viewer/index.ts
+@@ -65,7 +65,8 @@ function makeMapStateToProps() {
+             isCollapsedThreadsEnabled: isCollapsedThreadsEnabled(state),
+             appsEnabled: appsEnabled(state),
+             currentUserId,
+-            currentTeamId,
++            // PATCH(all-teams): read receipts belong to the channel's team.
++            currentTeamId: channel?.team_id || currentTeamId,
+             userThread,
+             selected,
+             postIds,
+diff --git a/webapp/channels/src/packages/mattermost-redux/src/actions/threads.ts b/webapp/channels/src/packages/mattermost-redux/src/actions/threads.ts
+index db7c9650..4b0d14df 100644
+--- a/webapp/channels/src/packages/mattermost-redux/src/actions/threads.ts
++++ b/webapp/channels/src/packages/mattermost-redux/src/actions/threads.ts
+@@ -43,10 +43,11 @@ export function fetchThreads(userId: string, teamId: string, {before = '', after
+     };
+ }
+ 
+-export function getThreadsForCurrentTeam({before = '', after = '', unread = false} = {}): ActionFuncAsync<UserThreadList> {
++// PATCH(all-teams): allow paging another team without switching the active route.
++export function getThreadsForCurrentTeam({before = '', after = '', unread = false} = {}, requestedTeamId?: string): ActionFuncAsync<UserThreadList> {
+     return async (dispatch, getState) => {
+         const userId = getCurrentUserId(getState());
+-        const teamId = getCurrentTeamId(getState());
++        const teamId = requestedTeamId ?? getCurrentTeamId(getState());
+ 
+         const response = await dispatch(fetchThreads(userId, teamId, {
+             before,
