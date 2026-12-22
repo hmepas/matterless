@@ -117,6 +117,82 @@ All runtime settings can go in `session.env` or in the process environment.
 | `MM_PROXY_PING_TIMEOUT_MS` | `5000` | Timeout for upstream reachability check before serving HTML |
 | `MM_SESSION_TOKEN`, `MM_SESSION_USERID`, `MM_SESSION_CSRF` | empty | Optional manual cookie seed if you do not use `/login` or `/__auth` |
 
+## Rewriting `mattermost://` deep links on macOS
+
+Clicking a `mattermost://` link outside the app sends the upstream hostname to Mattermost Desktop, which opens the real server or prompts you to add it instead of routing to `http://localhost:9005`.
+
+If you use [Hammerspoon](https://www.hammerspoon.org/), you can register it as the default `mattermost://` handler, rewrite the upstream host to `localhost:9005`, and forward the link straight to Mattermost Desktop. Save the snippet below as `~/.hammerspoon/mattermost_links.lua`, replace `mattermost.example.com` with your server's host, and add `require("mattermost_links")` near the top of `~/.hammerspoon/init.lua` before anything else loads `hs.urlevent`.
+
+```lua
+local SCHEME = "mattermost"
+local MATTERMOST_BUNDLE = "Mattermost.Desktop"
+local REWRITES = {
+  ["mattermost.example.com"] = "localhost:9005",
+}
+
+local rewrites = {}
+for k, v in pairs(REWRITES) do
+  rewrites[string.lower(k)] = v
+end
+
+local function rewriteURL(fullURL)
+  if type(fullURL) ~= "string" then return fullURL end
+  local prefix, host, rest = fullURL:match("^([Mm][Aa][Tt][Tt][Ee][Rr][Mm][Oo][Ss][Tt]://)([^/?#]+)(.*)$")
+  if not prefix then return fullURL end
+  local lowerHost = host:lower()
+  local bareHost = lowerHost:gsub(":443$", ""):gsub(":80$", "")
+  local target = rewrites[lowerHost] or rewrites[bareHost]
+  if not target then return fullURL end
+  return prefix .. target .. rest
+end
+
+-- Capture hs.urlevent's default dispatcher before replacing setCallback so
+-- hammerspoon://, http(s)://, and mailto: handlers keep working.
+local defaultUrlCallback = nil
+if not package.loaded["hs.urlevent"] then
+  local lib = require("hs.liburlevent")
+  local origSetCallback = lib.setCallback
+  lib.setCallback = function(fn)
+    defaultUrlCallback = fn
+    return origSetCallback(fn)
+  end
+  require("hs.urlevent")
+  lib.setCallback = origSetCallback
+end
+
+local urlevent = require("hs.urlevent")
+
+local function handleURL(scheme, event, params, fullURL, senderPID)
+  if string.lower(scheme or "") == SCHEME then
+    local targetURL = rewriteURL(fullURL)
+    if not urlevent.openURLWithBundle(targetURL, MATTERMOST_BUNDLE) then
+      hs.alert.show("Failed to open Mattermost link")
+    end
+    return
+  end
+
+  if defaultUrlCallback then
+    return defaultUrlCallback(scheme, event, params, fullURL, senderPID)
+  end
+
+  if (scheme == "http" or scheme == "https" or scheme == "file") and urlevent.httpCallback then
+    return urlevent.httpCallback(scheme, event, params, fullURL, senderPID)
+  elseif scheme == "mailto" and urlevent.mailtoCallback then
+    return urlevent.mailtoCallback(scheme, event, params, fullURL, senderPID)
+  end
+end
+
+if hs.application.pathForBundleID(MATTERMOST_BUNDLE) then
+  urlevent.setCallback(handleURL)
+  local ownBundle = hs.processInfo.bundleID
+  if string.lower(urlevent.getDefaultHandler(SCHEME) or "") ~= string.lower(ownBundle) then
+    urlevent.setDefaultHandler(SCHEME, ownBundle)
+  end
+end
+```
+
+Reload Hammerspoon to apply it. The script skips registration if Mattermost Desktop is not installed. To undo it later, remove the `require` line and run `hs.urlevent.setDefaultHandler("mattermost", "Mattermost.Desktop")` in the Hammerspoon console.
+
 ## Read-only agent access
 
 The project-local `mm` skill uses the proxy's active login. No global installation, cookies or CLI config needed. Start the updated proxy normally and run from this repository:
